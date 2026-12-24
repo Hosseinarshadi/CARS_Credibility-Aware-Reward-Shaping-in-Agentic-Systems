@@ -3,7 +3,7 @@
 Run from the E8 branch: python e8_sanitize.py
 Default input: ~/Downloads/approval_records.jsonl. No files written by default.
 Optional: python e8_sanitize.py INPUT --output NEW_FILE (keep both outside git).
-Only use for a single export. 'runs' counts distinct source tasks, not independent
+Only use for a single export. 'runs' counts source task groups (including one bucket for missing task IDs), not independent
 experiments. Event numbers are assigned in file order. Labels reflect recorded
 statuses only. Unknown statuses remain unknown. No policy outcomes are inferred.
 """
@@ -11,7 +11,7 @@ import argparse
 import json
 from pathlib import Path
 
-from e8_offline_audit import audit, unique_keys
+from e8_offline_audit import audit
 
 STATUS = {
     "denied": "deny", "deny": "deny", "rejected": "deny", "reject": "deny",
@@ -25,24 +25,54 @@ def identifier(value):
     return str(value).strip()
 
 
-def sanitize(stream):
+class Pairs(list):
+    """Distinguish JSON objects from arrays without interpreting ignored fields."""
+
+
+def sanitize(stream, stats):
+    if stream.peek(4).startswith((b"\xff\xfe", b"\xfe\xff")):
+        import io
+        stream = io.TextIOWrapper(stream, encoding="utf-16", errors="strict")
     tasks, seen = {}, set()
     for number, line in enumerate(stream, 1):
+        def fail(reason):
+            raise ValueError(f"Line {number}: {reason}") from None
+
         try:
-            record = json.loads(line, object_pairs_hook=unique_keys)
-            if type(record) is not dict:
-                raise ValueError
-            task = identifier(record["task_id"])
+            obj = json.loads(line, object_pairs_hook=Pairs)
+        except (ValueError, RecursionError):
+            fail("invalid JSON or encoding; expected one object per line")
+        if not isinstance(obj, Pairs):
+            fail("expected a JSON object")
+        record = {}
+        for field, value in obj:
+            if field in ("task_id", "id", "status"):
+                if field in record:
+                    fail("repeated field " + field)
+                record[field] = value
+        for field in ("id", "status"):
+            if field not in record:
+                fail("missing " + field)
+        raw_task = record.get("task_id")
+        if raw_task is None or (isinstance(raw_task, str) and not raw_task.strip()):
+            task = None
+            stats["rows_without_task_id"] += 1
+        else:
+            try:
+                task = identifier(raw_task)
+            except ValueError:
+                fail("task_id must be text, integer or null")
+        try:
             key = task, identifier(record["id"])
-            if key in seen:
-                raise ValueError
-            seen.add(key)
-            status = record["status"]
-            if status is not None and type(status) is not str:
-                raise ValueError
-            observed = STATUS.get((status or "").strip().lower(), "unknown")
-        except (KeyError, ValueError, TypeError, RecursionError):
-            raise ValueError(f"Invalid or duplicate approval at line {number}") from None
+        except ValueError:
+            fail("id must be a nonempty string or integer")
+        if key in seen:
+            fail("duplicate approval id in task group")
+        seen.add(key)
+        status = record["status"]
+        if status is not None and type(status) is not str:
+            fail("status must be text or null")
+        observed = STATUS.get((status or "").strip().lower(), "unknown")
         event = dict(run=tasks.setdefault(task, len(tasks) + 1), event=number,
                      observed=observed, intent="unknown")
         yield (json.dumps(event, separators=(",", ":")) + "\n").encode("ascii")
@@ -58,10 +88,12 @@ def main():
     try:
         if any(p and p.resolve().is_relative_to(root) for p in (args.source, args.output)):
             parser.error("Keep input and output outside the checkout.")
+        stats = {"rows_without_task_id": 0}
         with args.source.open("rb") as source:
-            lines = list(sanitize(source))
+            lines = list(sanitize(source, stats))
         result = audit(lines)
-        result["run_unit"] = "distinct source tasks within this export"
+        result.update(stats)
+        result["run_unit"] = "task groups; missing IDs share one unknown bucket"
         if args.output:
             with args.output.open("xb") as output:
                 output.writelines(lines)
@@ -70,6 +102,8 @@ def main():
         parser.error("Output exists. Choose a new name or omit --output.")
     except OSError:
         parser.error("Check the local file path and permissions.")
+    except UnicodeError:
+        parser.error("Invalid text encoding")
     except ValueError as error:
         parser.error(str(error))
 
